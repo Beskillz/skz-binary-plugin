@@ -1,0 +1,5 @@
+# los archivos se guardan tal cual están (sin cambiarles los finales de línea)
+* -text
+# lo que corre en la Mac de GitHub tiene que llegar con finales de línea de Mac/Linux
+*.sh text eol=lf
+*.yml text eol=lf

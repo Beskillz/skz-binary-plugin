@@ -1,0 +1,179 @@
+# Compila SKZ BINARY para Mac en una Mac de GitHub y deja el instalador (.pkg) para bajar.
+# Se corre a mano (pestaña Actions > «Instalador para Mac» > Run workflow) o subiendo una etiqueta que empiece con «mac-»
+# (git tag mac-0.3.1 && git push origin mac-0.3.1): así se lanza sin navegador. No publica nada: el .pkg queda como archivo
+# de esa corrida y en la rama «mac-instalador», junto con el registro de la compilación y de las pruebas (así se leen con git).
+# JUCE y clap-juce-extensions se bajan en las mismas versiones que usa SKZ COSMOS (acá no son submódulos).
+name: Instalador para Mac
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'mac-*'
+
+permissions:
+  contents: write
+
+jobs:
+  mac:
+    # Con una etiqueta que termina en «-intel» (mac-0.3.1-intel) compila en una Mac Intel de GitHub: sirve cuando no hay Macs
+    # nuevas libres («not acquired by Runner»). El instalador sale igual: el programa es universal (arm64 + x86_64).
+    runs-on: ${{ endsWith(github.ref_name, '-intel') && 'macos-15-intel' || 'macos-latest' }}
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Preparar
+        run: brew install ninja
+      - name: Traer JUCE y clap-juce-extensions
+        run: |
+          if [ ! -f libs/JUCE/CMakeLists.txt ]; then
+            mkdir -p libs/JUCE
+            git -C libs/JUCE init -q
+            git -C libs/JUCE remote add origin https://github.com/juce-framework/JUCE
+            git -C libs/JUCE fetch -q --depth 1 origin dabd5ad13cd869cba41046947fffc8e5ce5cd662
+            git -C libs/JUCE checkout -q FETCH_HEAD
+            git clone -q https://github.com/free-audio/clap-juce-extensions libs/clap-juce-extensions
+            git -C libs/clap-juce-extensions checkout -q 3837f4a6ed2ab0ba46aba69ae5b7041c7c64ce74
+            git -C libs/clap-juce-extensions submodule update --init --recursive
+          fi
+      # «-k 0»: si algo no compila sigue con lo demás, así todos los errores salen en una sola corrida.
+      - name: Compilar
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release 2>&1 | tee /tmp/registro.txt
+          cmake --build build --config Release --target SKZBinary_VST3 SKZBinary_AU SKZBinary_CLAP SKZBinary_Standalone -- -k 0 2>&1 | tee -a /tmp/registro.txt
+      - name: Armar el instalador
+        run: bash instalador/armar_pkg.sh build 2>&1 | tee -a /tmp/registro.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SKZ-BINARY-mac
+          path: instalador/out/*.pkg
+      # De acá para abajo son comprobaciones en esta Mac: si alguna falla, el instalador sale igual y el motivo queda en el registro.
+      - name: Mirar lo armado (las dos arquitecturas, el tipo de Audio Unit, el texto del permiso)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          A="build/SKZBinary_artefacts/Release"
+          {
+            echo "== arquitecturas (tienen que ser dos: x86_64 arm64)"
+            lipo -archs "$A/VST3/SKZ BINARY.vst3/Contents/MacOS/SKZ BINARY" || true
+            lipo -archs "$A/AU/SKZ BINARY.component/Contents/MacOS/SKZ BINARY" || true
+            lipo -archs "$A/CLAP/SKZ BINARY.clap/Contents/MacOS/SKZ BINARY" || true
+            lipo -archs "$A/Standalone/SKZ BINARY.app/Contents/MacOS/SKZ BINARY" || true
+            echo "== Audio Unit (type tiene que decir aufx)"
+            /usr/libexec/PlistBuddy -c "Print :AudioComponents" "$A/AU/SKZ BINARY.component/Contents/Info.plist" || true
+            echo "== la app"
+            /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$A/Standalone/SKZ BINARY.app/Contents/Info.plist" || true
+            /usr/libexec/PlistBuddy -c "Print :NSMicrophoneUsageDescription" "$A/Standalone/SKZ BINARY.app/Contents/Info.plist" || true
+            echo "== firma (sin cuenta de Apple: tiene que decir adhoc)"
+            codesign -dv "$A/VST3/SKZ BINARY.vst3" 2>&1 | head -6 || true
+            echo "== lo que lleva el instalador"
+            pkgutil --payload-files instalador/out/*.pkg | grep -E '(\.vst3|\.component|\.clap|\.app)$' || true
+            sw_vers || true
+            uname -m
+          } 2>&1 | tee /tmp/pruebas.txt
+      - name: Probar el Audio Unit con el validador de Apple (auval)
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          mkdir -p "$HOME/Library/Audio/Plug-Ins/Components"
+          cp -R "build/SKZBinary_artefacts/Release/AU/SKZ BINARY.component" "$HOME/Library/Audio/Plug-Ins/Components/"
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 3
+          {
+            echo "== auval (el validador de Audio Units de Apple; es el que corre Logic antes de aceptar un plugin)"
+            auval -v aufx Skzb Bskz && echo "auval: PASA" || echo "auval: NO PASA"
+          } 2>&1 | tee -a /tmp/pruebas.txt
+      - name: Probar el VST3 y el Audio Unit con pluginval (los carga, les pasa audio y abre la ventana)
+        continue-on-error: true
+        timeout-minutes: 12
+        run: |
+          cd /tmp
+          curl -sSL -o pluginval.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+          unzip -q -o pluginval.zip
+          P=/tmp/pluginval.app/Contents/MacOS/pluginval
+          A="$GITHUB_WORKSPACE/build/SKZBinary_artefacts/Release"
+          {
+            echo "== pluginval con el VST3"
+            "$P" --strictness-level 5 --validate-in-process --timeout-ms 180000 --validate "$A/VST3/SKZ BINARY.vst3" && echo "pluginval VST3: PASA" || echo "pluginval VST3: NO PASA"
+            echo "== pluginval con el Audio Unit"
+            "$P" --strictness-level 5 --validate-in-process --timeout-ms 180000 --validate "$HOME/Library/Audio/Plug-Ins/Components/SKZ BINARY.component" && echo "pluginval AU: PASA" || echo "pluginval AU: NO PASA"
+          } 2>&1 | tee -a /tmp/pruebas.txt
+          # Si el programa de prueba se cerró de golpe, la Mac deja un informe: de ahí sale quién fue (el plugin o el programa).
+          cat > /tmp/leer_ips.py <<'PY'
+          import json, sys
+          t = open(sys.argv[1], errors='replace').read()
+          cab, _, cuerpo = t.partition('\n')
+          d = json.loads(cuerpo)
+          im = d.get('usedImages', [])
+          print('motivo:', d.get('exception', {}), '|', d.get('termination', {}))
+          for h in d.get('threads', []):
+              if h.get('triggered'):
+                  for f in h.get('frames', [])[:30]:
+                      i = f.get('imageIndex', -1)
+                      print('  ', im[i].get('name', '?') if 0 <= i < len(im) else '?', '|', f.get('symbol', hex(f.get('imageOffset', 0))))
+          PY
+          sleep 8
+          {
+            echo "== informes de cierre de golpe (si no hay ninguno, mejor)"
+            ls -t "$HOME/Library/Logs/DiagnosticReports/" 2>/dev/null | head -6 || true
+            for f in $(ls -t "$HOME/Library/Logs/DiagnosticReports/"*.ips 2>/dev/null | head -2); do
+              echo "--- $f"
+              python3 /tmp/leer_ips.py "$f" || head -c 4000 "$f"
+            done
+          } 2>&1 | tee -a /tmp/pruebas.txt
+      # La ventana dibujada en una Mac (letras, brillos y colores): en la PC no hay con qué verla. La app saca la foto sola, muda y
+      # sin guardar nada (lo mismo que herramientas/probar.ps1). Con el .json viene cuánto tarda en dibujar.
+      - name: Sacar fotos de la ventana
+        continue-on-error: true
+        timeout-minutes: 6
+        run: |
+          APP="$GITHUB_WORKSPACE/build/SKZBinary_artefacts/Release/Standalone/SKZ BINARY.app/Contents/MacOS/SKZ BINARY"
+          mkdir -p /tmp/fotos/datos
+          foto() {
+            local n="$1"; shift
+            env SKZ_BINARY_CARPETA=/tmp/fotos/datos SKZ_MUDO=1 SKZ_FIX_CARPETA=/tmp/fotos/datos/fix SKZ_FIX_MANDAR=0 SKZ_INSTRUCTIVO=/tmp/fotos/datos/i.txt \
+              SKZ_CAPTURA="/tmp/fotos/foto-mac-$n.png" SKZ_VOLCAR="/tmp/fotos/foto-mac-$n.json" SKZ_ESPERA=6 "$@" "$APP" >"/tmp/fotos/$n.log" 2>&1 &
+            local p=$! k=0
+            while kill -0 $p 2>/dev/null && [ $k -lt 35 ]; do sleep 1; k=$((k + 1)); done
+            if kill -0 $p 2>/dev/null; then echo "$n: no se cerró sola"; kill -9 $p || true; fi
+            wait $p && echo "$n: cerró bien en $k s" || echo "$n: salió con código $?"
+            tail -3 "/tmp/fotos/$n.log" || true
+          }
+          {
+            echo "== fotos de la ventana"
+            foto sencillo SKZ_TOCAR=1
+            foto fase SKZ_TOCAR=1 SKZ_BAJO=2 SKZ_FASE_AUTO=1 SKZ_BUSCA=2.8
+            foto avanzado SKZ_TOCAR=1 SKZ_AVANZADO=1 SKZ_IDIOMA=en
+            foto emisor SKZ_TOCAR=1 SKZ_COMO_PLUGIN=1 SKZ_ROL=bombo SKZ_BOMBO_HZ=43.65
+            ls -l /tmp/fotos
+          } 2>&1 | tee -a /tmp/pruebas.txt
+      # El instalador y los registros quedan además en la rama «mac-instalador» de este mismo repositorio: así se traen con git,
+      # sin navegador. Corre siempre: si la compilación falló, deja el registro con los errores.
+      - name: Dejar el instalador y los registros en la rama mac-instalador
+        if: always()
+        run: |
+          V="$(head -n 1 VERSION | tr -d '\r\n ')"
+          mkdir -p /tmp/salida
+          cp instalador/out/*.pkg /tmp/salida/ 2>/dev/null || true
+          cp /tmp/fotos/foto-mac-*.png /tmp/fotos/foto-mac-*.json /tmp/salida/ 2>/dev/null || true
+          if [ -f /tmp/registro.txt ]; then cp /tmp/registro.txt "/tmp/salida/registro-mac-$V.txt"; else echo "no se llegó a compilar" > "/tmp/salida/registro-mac-$V.txt"; fi
+          if [ -f /tmp/pruebas.txt ]; then cp /tmp/pruebas.txt "/tmp/salida/pruebas-mac-$V.txt"; fi
+          git config user.name "BE SKILLZ (compilacion)"
+          git config user.email "261320818+Beskillz@users.noreply.github.com"
+          git fetch origin mac-instalador || true
+          if git rev-parse --verify origin/mac-instalador >/dev/null 2>&1; then
+            git checkout -f -B mac-instalador origin/mac-instalador
+          else
+            git checkout --orphan mac-instalador
+            git rm -rf --cached . >/dev/null
+          fi
+          cp /tmp/salida/* .
+          git add -- registro-mac-*.txt
+          if ls pruebas-mac-*.txt >/dev/null 2>&1; then git add -- pruebas-mac-*.txt; fi
+          if ls ./*.pkg >/dev/null 2>&1; then git add -- *.pkg; fi
+          if ls foto-mac-* >/dev/null 2>&1; then git add -- foto-mac-*; fi
+          git commit -m "Instalador para Mac de la corrida ${GITHUB_RUN_NUMBER} (${GITHUB_REF_NAME})"
+          git push origin mac-instalador

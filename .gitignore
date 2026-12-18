@@ -1,0 +1,12 @@
+# lo que se arma no va al repositorio (el armado vive en C:\dev\skzb-build)
+build/
+build-*/
+instalador/out/
+# JUCE y clap-juce-extensions: se bajan aparte (en la PC son los de SKZ COSMOS; en la Mac de GitHub los trae la receta)
+libs/
+*.bak
+__pycache__/
+.vs/
+.vscode/
+*.user
+CMakeUserPresets.json
